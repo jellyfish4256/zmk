@@ -840,8 +840,4 @@ ZMK_SUBSCRIPTION(zmk_ble, zmk_keycode_state_changed);
 // 未登録のままperipheralとのセキュリティネゴシエーションが始まり、
 // 失敗する(bt_smp: pairing failed, peer reason 0x3)ことがある。
 // 優先度を1つ早めて、認証コールバック登録を確実に先に完了させる。
-// SYS_INITの優先度はリンカがセクション名として直接使うため、単純な数値
-// リテラルである必要がある(CONFIG_ZMK_BLE_INIT_PRIORITY - 1 のような式は
-// マクロ展開されずそのまま埋め込まれ、"Undefined initialization levels used"
-// というリンクエラーになる)。デフォルト値50より確実に小さい固定値を使う。
-SYS_INIT(zmk_ble_init, APPLICATION, 49);
+SYS_INIT(zmk_ble_init, APPLICATION, CONFIG_ZMK_BLE_INIT_PRIORITY - 1);
