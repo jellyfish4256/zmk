@@ -831,4 +831,12 @@ ZMK_LISTENER(zmk_ble, zmk_ble_listener);
 ZMK_SUBSCRIPTION(zmk_ble, zmk_keycode_state_changed);
 #endif /* IS_ENABLED(CONFIG_ZMK_BLE_PASSKEY_ENTRY) */
 
-SYS_INIT(zmk_ble_init, APPLICATION, CONFIG_ZMK_BLE_INIT_PRIORITY);
+// cornix-tb: ble.c と split/bluetooth/central.c は同じ CONFIG_ZMK_BLE_INIT_PRIORITY
+// を使っているため、SYS_INITの実行順(≒settingsハンドラのcommit順)がリンク順という
+// 事実上不定な要素に左右される。central.c側の finish_init() (peripheralへの
+// スキャン・接続開始のトリガー) が、ble.c側の bt_conn_auth_cb_register()
+// (認証コールバック登録)より先に走ってしまうと、認証コールバックが
+// 未登録のままperipheralとのセキュリティネゴシエーションが始まり、
+// 失敗する(bt_smp: pairing failed, peer reason 0x3)ことがある。
+// 優先度を1つ早めて、認証コールバック登録を確実に先に完了させる。
+SYS_INIT(zmk_ble_init, APPLICATION, CONFIG_ZMK_BLE_INIT_PRIORITY - 1);
