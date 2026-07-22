@@ -62,6 +62,10 @@ struct peripheral_slot {
     uint16_t selected_physical_layout_handle;
     uint8_t position_state[POSITION_STATE_DATA_LEN];
     uint8_t changed_positions[POSITION_STATE_DATA_LEN];
+    // cornix-tb: GATT探索/購読と認証(security)が並行して進む際、認証失敗の
+    // タイミングでたまたま処理中だった購読が失われたまま再試行されない
+    // 既知の競合への対策。1コネクションにつき1回だけ探索をやり直すためのフラグ。
+    bool discovery_retry_done;
 };
 
 #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
@@ -219,6 +223,7 @@ int release_peripheral_slot(int index) {
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
     slot->update_hid_indicators = 0;
 #endif // IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
+    slot->discovery_retry_done = false;
 
     return 0;
 }
@@ -990,7 +995,36 @@ static void split_central_disconnected(struct bt_conn *conn, uint8_t reason) {
 static void split_central_security_changed(struct bt_conn *conn, bt_security_t level,
                                            enum bt_security_err err) {
     struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
-    if (!slot || !slot->selected_physical_layout_handle) {
+    if (!slot) {
+        return;
+    }
+
+    // cornix-tb: 既知の競合対策。
+    //
+    // このsplit central実装は、接続直後に認証(security)とGATT探索/購読を
+    // 並行して進める。認証が(一時的に)失敗すると、その瞬間にちょうど処理中
+    // だったcharacteristicの購読(bt_gatt_subscribe)だけが失われ、以後
+    // 再試行されないまま放置されることがある(実機ログで確認済み: input
+    // characteristicの購読が失われ、pointing deviceのデータが永久に
+    // 届かなくなる)。
+    //
+    // 認証エラーが発生し、かつこのコネクションでまだリトライしていなければ、
+    // GATT探索を1回だけ最初からやり直す。bt_gatt_subscribeは既に成功して
+    // いる購読に対して呼んでも -EALREADY を返すだけなので、丸ごと
+    // 再実行しても副作用はない。
+    if (err > 0 && !slot->discovery_retry_done) {
+        LOG_WRN("Security failed for split peripheral connection (err %d) - retrying GATT "
+                "discovery once in case a subscription was interrupted mid-negotiation",
+                err);
+        slot->discovery_retry_done = true;
+#if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
+        release_peripheral_input_subs(conn);
+#endif // IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
+        slot->subscribe_params.value_handle = 0;
+        split_central_process_connection(conn);
+    }
+
+    if (!slot->selected_physical_layout_handle) {
         return;
     }
 
