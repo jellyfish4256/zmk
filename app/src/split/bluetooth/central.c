@@ -66,6 +66,11 @@ struct peripheral_slot {
     // タイミングでたまたま処理中だった購読が失われたまま再試行されない
     // 既知の競合への対策。1コネクションにつき1回だけ探索をやり直すためのフラグ。
     bool discovery_retry_done;
+    // 認証失敗時にGATT探索をやり直すためのワーク。security_changedコールバックの
+    // 中から直接 discover_params を上書きすると、まだ進行中だった探索リクエストと
+    // 衝突して即座に(実際には無線通信していないのに)偽の "Discover complete" が
+    // 返ってきてしまうため、少し遅延させて実行する。
+    struct k_work_delayable discovery_retry_work;
 };
 
 #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
@@ -185,6 +190,8 @@ int release_peripheral_slot(int index) {
     }
 
     LOG_DBG("Releasing peripheral slot at %d", index);
+
+    k_work_cancel_delayable(&slot->discovery_retry_work);
 
     if (slot->conn != NULL) {
         bt_conn_unref(slot->conn);
@@ -992,6 +999,27 @@ static void split_central_disconnected(struct bt_conn *conn, uint8_t reason) {
     start_scanning();
 }
 
+// GATT探索を実際にやり直すハンドラ。security_changedコールバックの延長で
+// 同期的に呼ぶと、まだ進行中だった探索リクエスト(discover_params)を
+// 上書きしてしまい、実際には無線通信していないのに即座に偽の
+// "Discover complete" が返ってきてしまう(実機ログで確認済み)。
+// 少し遅延させることで、割り込まれた探索が(成功にせよ失敗にせよ)
+// 一旦収まってから安全にやり直せるようにする。
+static void discovery_retry_work_handler(struct k_work *work) {
+    struct k_work_delayable *dwork = k_work_delayable_from_work(work);
+    struct peripheral_slot *slot = CONTAINER_OF(dwork, struct peripheral_slot, discovery_retry_work);
+
+    if (slot->conn == NULL) {
+        return; // その間に切断済み
+    }
+
+#if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
+    release_peripheral_input_subs(slot->conn);
+#endif // IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
+    slot->subscribe_params.value_handle = 0;
+    split_central_process_connection(slot->conn);
+}
+
 static void split_central_security_changed(struct bt_conn *conn, bt_security_t level,
                                            enum bt_security_err err) {
     struct peripheral_slot *slot = peripheral_slot_for_conn(conn);
@@ -1009,19 +1037,15 @@ static void split_central_security_changed(struct bt_conn *conn, bt_security_t l
     // 届かなくなる)。
     //
     // 認証エラーが発生し、かつこのコネクションでまだリトライしていなければ、
-    // GATT探索を1回だけ最初からやり直す。bt_gatt_subscribeは既に成功して
-    // いる購読に対して呼んでも -EALREADY を返すだけなので、丸ごと
-    // 再実行しても副作用はない。
+    // GATT探索を1回だけ最初からやり直す(実際の実行は少し遅延させて行う。
+    // 上のコメント参照)。bt_gatt_subscribeは既に成功している購読に対して
+    // 呼んでも -EALREADY を返すだけなので、丸ごと再実行しても副作用はない。
     if (err > 0 && !slot->discovery_retry_done) {
         LOG_WRN("Security failed for split peripheral connection (err %d) - retrying GATT "
                 "discovery once in case a subscription was interrupted mid-negotiation",
                 err);
         slot->discovery_retry_done = true;
-#if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
-        release_peripheral_input_subs(conn);
-#endif // IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
-        slot->subscribe_params.value_handle = 0;
-        split_central_process_connection(conn);
+        k_work_schedule(&slot->discovery_retry_work, K_MSEC(300));
     }
 
     if (!slot->selected_physical_layout_handle) {
@@ -1184,6 +1208,10 @@ static int zmk_split_bt_central_init(void) {
                        K_THREAD_STACK_SIZEOF(split_central_split_run_q_stack),
                        CONFIG_ZMK_BLE_THREAD_PRIORITY, NULL);
     bt_conn_cb_register(&conn_callbacks);
+
+    for (int i = 0; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT; i++) {
+        k_work_init_delayable(&peripherals[i].discovery_retry_work, discovery_retry_work_handler);
+    }
 
 #if IS_ENABLED(CONFIG_SETTINGS)
     settings_register(&ble_central_settings_handler);
