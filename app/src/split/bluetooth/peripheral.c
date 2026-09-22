@@ -74,25 +74,49 @@ static int start_advertising(bool low_duty) {
 
 static bool low_duty_advertising = false;
 static bool enabled = false;
+static uint8_t advertising_retries;
+
+static void advertising_cb(struct k_work *work);
+K_WORK_DELAYABLE_DEFINE(advertising_work, advertising_cb);
+
+static void request_advertising(void) {
+    advertising_retries = 0;
+    k_work_reschedule(&advertising_work, K_NO_WAIT);
+}
 
 static void advertising_cb(struct k_work *work) {
+    if (!enabled || is_connected) {
+        return;
+    }
     const int err = start_advertising(low_duty_advertising);
-    if (err < 0) {
+    if (err < 0 && err != -EALREADY) {
         LOG_ERR("Failed to start advertising (%d)", err);
+        /* A disconnected connection can still be held by an in-flight notify.
+         * Let it unwind before retrying; never erase bonds or reboot here.
+         */
+        if (IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_ADV_RETRY) && enabled &&
+            !is_connected && advertising_retries < 8) {
+            advertising_retries++;
+            LOG_WRN("Retrying peripheral advertising (%u/8)", advertising_retries);
+            k_work_reschedule(&advertising_work, K_MSEC(500));
+        }
+    } else {
+        advertising_retries = 0;
     }
 }
 
-K_WORK_DEFINE(advertising_work, advertising_cb);
-
 static void connected(struct bt_conn *conn, uint8_t err) {
     is_connected = (err == 0);
+    if (is_connected) {
+        k_work_cancel_delayable(&advertising_work);
+    }
 
     raise_zmk_split_peripheral_status_changed(
         (struct zmk_split_peripheral_status_changed){.connected = is_connected});
 
     if (err == BT_HCI_ERR_ADV_TIMEOUT && enabled) {
         low_duty_advertising = true;
-        k_work_submit(&advertising_work);
+        request_advertising();
     }
 }
 
@@ -110,7 +134,7 @@ static void disconnected(struct bt_conn *conn, uint8_t reason) {
 
     if (enabled) {
         low_duty_advertising = false;
-        k_work_submit(&advertising_work);
+        request_advertising();
     }
 }
 
@@ -171,9 +195,10 @@ static int split_peripheral_bt_set_enabled(bool en) {
 
     enabled = en;
     if (en) {
-        k_work_submit(&advertising_work);
+        request_advertising();
         return 0;
     } else {
+        k_work_cancel_delayable(&advertising_work);
         struct bt_conn *conn = NULL;
         bt_conn_foreach(BT_CONN_TYPE_LE, find_first_conn, &conn);
         if (conn) {

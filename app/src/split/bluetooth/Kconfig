@@ -78,6 +78,13 @@ endif # ZMK_SPLIT_ROLE_CENTRAL
 
 if !ZMK_SPLIT_ROLE_CENTRAL
 
+config ZMK_SPLIT_BLE_PERIPHERAL_ADV_RETRY
+    bool "Retry failed peripheral advertising after disconnect"
+    default n
+    help
+      Retry advertising at 500 ms intervals, at most eight times, when a
+      previous connection may still be held by an in-flight notification.
+
 config ZMK_SPLIT_BLE_PERIPHERAL_STACK_SIZE
     int "BLE split peripheral notify thread stack size"
     default 756
